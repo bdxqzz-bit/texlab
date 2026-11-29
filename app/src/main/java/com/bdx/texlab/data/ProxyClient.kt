@@ -177,6 +177,28 @@ data class DocumentAnswer(
 )
 
 @Serializable
+private data class QuizBody(val methodId: String)
+
+@Serializable
+private data class QuizQuestionDto(
+    val id: Int = 0,
+    val type: String = "",
+    val prompt: String = "",
+    val options: List<String> = emptyList(),
+    val answerIndex: Int = -1,
+    val answer: String = "",
+    val accept: List<String> = emptyList(),
+    val explanation: String = "",
+)
+
+@Serializable
+private data class QuizResponse(
+    val methodId: String = "",
+    val questions: List<QuizQuestionDto> = emptyList(),
+    val usage: UsageDto? = null,
+)
+
+@Serializable
 private data class AiProviderBody(
     val provider: String,
     val apiKey: String,
@@ -661,6 +683,23 @@ class ProxyClient(
     }
 
     /**
+     * Asks the proxy for a five-question test on one method. The Worker writes it with Gemini from
+     * the method's PDF and charges one Ask AI question; only Pro and Max may ask (`403` otherwise).
+     * The answer key comes back with the questions, so grading needs no further request.
+     */
+    suspend fun generateMethodQuiz(methodId: String): MethodQuiz = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(QuizBody.serializer(), QuizBody(methodId = methodId))
+        val raw = post("/api/documents/quiz", payload)
+        val response = json.decodeFromString<QuizResponse>(raw)
+        MethodQuiz(
+            methodId = response.methodId.ifBlank { methodId },
+            questions = response.questions.mapNotNull { it.toQuizQuestion() },
+            asksLimit = response.usage?.asksLimit ?: 0,
+            asksUsed = response.usage?.asksUsed ?: 0,
+        )
+    }
+
+    /**
      * A Max member's own AI provider for the Ask AI button, as the proxy holds it. Only the last
      * four characters of a saved key are ever returned.
      */
@@ -850,6 +889,31 @@ private fun AiProviderResponse.toAiProviderInfo() = AiProviderInfo(
     canSet = canSet,
     kvReady = kvReady,
 )
+
+private fun QuizQuestionDto.toQuizQuestion(): MethodQuizQuestion? {
+    if (prompt.isBlank()) return null
+    return if (type.equals("choice", ignoreCase = true)) {
+        if (options.size < 2 || answerIndex !in options.indices) return null
+        MethodQuizQuestion(
+            id = id,
+            type = QuizQuestionType.CHOICE,
+            prompt = prompt,
+            options = options,
+            answerIndex = answerIndex,
+            explanation = explanation,
+        )
+    } else {
+        if (answer.isBlank()) return null
+        MethodQuizQuestion(
+            id = id,
+            type = QuizQuestionType.SHORT,
+            prompt = prompt,
+            answer = answer,
+            accept = accept,
+            explanation = explanation,
+        )
+    }
+}
 
 private fun UsageDto.toQuota(level: String?) = UsageQuota(
     level = MembershipLevel.from(level),

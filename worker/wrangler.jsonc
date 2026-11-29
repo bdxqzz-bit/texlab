@@ -29,11 +29,11 @@
     // In-app updates: what GET /api/app/latest tells installed apps. Publish a new build, then
     // raise APP_VERSION_CODE and set APP_APK_URL to the signed APK's public https URL. Raise
     // APP_MIN_SUPPORTED to the new versionCode to force older installs to update.
-    "APP_VERSION_CODE": "15",
-    "APP_VERSION_NAME": "0.1.23",
+    "APP_VERSION_CODE": "16",
+    "APP_VERSION_NAME": "0.1.24",
     "APP_MIN_SUPPORTED": "1",
-    "APP_APK_URL": "https://github.com/bdxqzz-bit/texlab/releases/download/v0.1.23/app-release.apk",
-    "APP_RELEASE_NOTES": "Max members can answer Ask AI on their own Gemini, OpenAI or Grok key from AI provider in the corner menu. The key is checked with the provider before it is saved, so a mistyped key is caught right there.",
+    "APP_APK_URL": "https://github.com/bdxqzz-bit/texlab/releases/download/v0.1.24/app-release.apk",
+    "APP_RELEASE_NOTES": "A method screen now has a Test your knowledge button: five questions written from the method's own document, graded on the phone. The test is for Pro and Max members and costs one Ask AI from the daily allowance. Short answers are now graded word by word, so an answer that negates the right one, like 'not cellulose', is marked wrong.",
     // Days of Pro both sides get when an invitation code is redeemed (default 7).
     "INVITE_TRIAL_DAYS": "7"
   }

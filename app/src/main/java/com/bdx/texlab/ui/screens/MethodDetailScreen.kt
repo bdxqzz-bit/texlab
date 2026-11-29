@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -48,6 +49,7 @@ import com.bdx.texlab.data.TestMethod
 import com.bdx.texlab.data.UsageQuota
 import com.bdx.texlab.ui.DocumentChatState
 import com.bdx.texlab.ui.DownloadStatus
+import com.bdx.texlab.ui.MethodQuizState
 
 /**
  * Details for one method, straight from its Airtable row: method, name, year, scope and the
@@ -68,6 +70,12 @@ fun MethodDetailScreen(
     onAskAi: () -> Unit,
     onDismissChat: () -> Unit,
     onAskDocument: (String) -> Unit,
+    quiz: MethodQuizState,
+    onOpenQuiz: () -> Unit,
+    onDismissQuiz: () -> Unit,
+    onAnswerQuiz: (Int, String) -> Unit,
+    onSubmitQuiz: () -> Unit,
+    onRetryQuiz: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -227,6 +235,21 @@ fun MethodDetailScreen(
                 }
             }
 
+            // Five AI-written questions on this method, with the answers checked on the spot.
+            OutlinedButton(
+                onClick = onOpenQuiz,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            ) {
+                Icon(Icons.Filled.Quiz, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Test your knowledge")
+            }
+            Text(
+                text = "Five questions about this method, checked as you go. Pro and Max members.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             downloadStatus?.let { status ->
                 when {
                     status.inProgress -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -267,6 +290,17 @@ fun MethodDetailScreen(
             quota = quota,
             onDismiss = onDismissChat,
             onAsk = onAskDocument,
+        )
+    }
+
+    if (method != null && quiz.methodId == method.id) {
+        MethodQuizDialog(
+            methodTitle = method.title,
+            quiz = quiz,
+            onDismiss = onDismissQuiz,
+            onAnswer = onAnswerQuiz,
+            onSubmit = onSubmitQuiz,
+            onRetry = onRetryQuiz,
         )
     }
 }

@@ -177,6 +177,13 @@ export const LIMITS = {
 };
 
 /**
+ * The method test: five questions about one method, written by Gemini. It is a paid-plan feature,
+ * so Basic members are turned away before any AI call is made.
+ */
+export const QUIZ_QUESTION_COUNT = 5;
+export const QUIZ_LEVELS = ['pro', 'max'];
+
+/**
  * Invitation codes: every member has one, shown under the app's ⋮ menu. A member who signs up and
  * redeems someone else's code gives **both** sides this many days of Pro. The trial is a level
  * overlay kept in KV, so no extra Airtable column is needed and an administrator's own Level is
@@ -396,6 +403,88 @@ export function parseUploadAnalysis(text) {
     scope: clean(body?.scope, 2000),
     standard: /^iso$/i.test(standard) ? 'ISO' : /^aatcc$/i.test(standard) ? 'AATCC' : standard,
   };
+}
+
+/**
+ * Reads the five questions an AI test returns, tolerating a code fence or a sentence around the
+ * JSON, and drops every question that is not usable as asked: a choice needs its options and a
+ * valid correct index, a short answer needs the expected text. Ids are renumbered 1..5 so the app
+ * can key its answers without trusting the model's numbering.
+ */
+export function parseQuizQuestions(text) {
+  const clean = (value, max) =>
+    String(value ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, max);
+  const raw = String(text || '').trim();
+  const unfenced = raw.replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim();
+  let body = null;
+  const candidates = [
+    unfenced,
+    unfenced.slice(unfenced.indexOf('{'), unfenced.lastIndexOf('}') + 1),
+    unfenced.slice(unfenced.indexOf('['), unfenced.lastIndexOf(']') + 1),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      body = JSON.parse(candidate);
+      break;
+    } catch {
+      // Try the next shape.
+    }
+  }
+  const list = Array.isArray(body) ? body : Array.isArray(body?.questions) ? body.questions : [];
+  const questions = [];
+  for (const entry of list) {
+    const prompt = clean(entry?.prompt ?? entry?.question, 400);
+    if (!prompt) continue;
+    const explanation = clean(entry?.explanation, 600);
+    const options = (Array.isArray(entry?.options) ? entry.options : [])
+      .map((option) => clean(option, 200))
+      .filter(Boolean)
+      .slice(0, 6);
+    const declared = String(entry?.type || '').trim().toLowerCase();
+    const isChoice = declared === 'choice' || (!declared && options.length > 0);
+    if (isChoice) {
+      if (options.length < 2) continue;
+      let answerIndex = Number(
+        entry?.answerIndex ?? entry?.answer_index ?? entry?.correctIndex ?? entry?.correct_index,
+      );
+      if (!Number.isInteger(answerIndex) || answerIndex < 0 || answerIndex >= options.length) {
+        // Some models answer with the option text instead of its index.
+        const given = clean(entry?.answer ?? entry?.correctAnswer, 200).toLowerCase();
+        answerIndex = options.findIndex((option) => option.toLowerCase() === given);
+      }
+      if (!Number.isInteger(answerIndex) || answerIndex < 0 || answerIndex >= options.length) {
+        continue;
+      }
+      questions.push({
+        id: questions.length + 1,
+        type: 'choice',
+        prompt,
+        options,
+        answerIndex,
+        explanation,
+      });
+    } else {
+      const answer = clean(entry?.answer ?? entry?.correctAnswer ?? entry?.correct_answer, 200);
+      if (!answer) continue;
+      const accept = [answer, ...(Array.isArray(entry?.accept) ? entry.accept : [])]
+        .map((value) => clean(value, 200))
+        .filter(Boolean)
+        .slice(0, 6);
+      questions.push({
+        id: questions.length + 1,
+        type: 'short',
+        prompt,
+        answer,
+        accept,
+        explanation,
+      });
+    }
+  }
+  return questions.slice(0, QUIZ_QUESTION_COUNT);
 }
 
 export function sanitiseChatHistory(history, maxTurns = DOCUMENT_HISTORY_TURNS) {
@@ -2925,8 +3014,17 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
     });
   }
 
-  /** One Gemini generateContent call, answered as plain text. */
-  async function geminiAnswer({ apiBase, apiKey, model, system, contents }) {
+  /** One Gemini generateContent call, answered as plain text (or as JSON when asked). */
+  async function geminiAnswer({
+    apiBase,
+    apiKey,
+    model,
+    system,
+    contents,
+    temperature = 0.2,
+    maxOutputTokens = 1024,
+    responseMimeType,
+  }) {
     const response = await fetchImpl(
       `${apiBase}/models/${encodeURIComponent(model)}:generateContent`,
       {
@@ -2935,7 +3033,11 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
         body: JSON.stringify({
           system_instruction: { parts: [{ text: system.slice(0, 20000) }] },
           contents,
-          generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+          generationConfig: {
+            temperature,
+            maxOutputTokens,
+            ...(responseMimeType ? { responseMimeType } : {}),
+          },
         }),
       },
     );
@@ -3025,6 +3127,135 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
       throw new HttpError(502, 'ai_empty', 'The assistant returned an empty answer. Try again.');
     }
     return answer;
+  }
+
+  /**
+   * POST /api/documents/quiz writes a five-question test about one method.
+   *
+   * A paid-plan feature: Basic members get `403 level_required` before Gemini is called, and one
+   * test is charged as one Ask AI question (refunded if generation fails). The method's PDF is sent
+   * inline so the questions come from the document itself; a method with no readable PDF still
+   * gets a test, grounded in its recorded details and told not to invent clause numbers.
+   *
+   * The answer key travels with the questions and the app grades the member's answers locally, so
+   * a test needs exactly one AI call and no state on the Worker.
+   */
+  async function generateQuiz(request) {
+    const { membership, recordId: memberRecordId } = await requireMember(request);
+    const level = normaliseLevel(membership.level);
+    if (!QUIZ_LEVELS.includes(level)) {
+      throw new HttpError(
+        403,
+        'level_required',
+        'The method test is a Pro and Max feature. Upgrade your membership to take it.',
+      );
+    }
+    if (!config.geminiApiKey) {
+      throw new HttpError(
+        500,
+        'gemini_not_configured',
+        'The method test is not configured: set the Worker secret GEMINI_API_KEY to a Google AI Studio key.',
+      );
+    }
+
+    const payload = await jsonBody(request);
+    const recordId = String(payload?.methodId || '').trim();
+    if (!/^rec[A-Za-z0-9]{14}$/.test(recordId)) {
+      throw new HttpError(400, 'bad_request', 'A valid method id is required.');
+    }
+    const record = await methodRecord(recordId);
+    if (!record) throw new HttpError(404, 'not_found', 'That method is no longer in the library.');
+
+    if (memberRecordId && askingMembers.has(memberRecordId)) {
+      throw new HttpError(
+        429,
+        'assistant_busy',
+        'Wait for the current answer before starting a test.',
+        { headers: { 'Retry-After': '5' } },
+      );
+    }
+    const waitSeconds = geminiGate();
+    if (waitSeconds > 0) {
+      throw new HttpError(
+        429,
+        'assistant_busy',
+        `The assistant is busy right now. Try again in ${waitSeconds} seconds.`,
+        { headers: { 'Retry-After': String(waitSeconds) } },
+      );
+    }
+
+    // A test spends the lab's Gemini key, so it counts as one of today's Ask AI questions.
+    const quota = await consumeQuota({ recordId: memberRecordId, level, kind: 'ask' });
+
+    const method = mapMethod(record, '');
+    const context = documentContext(record.fields || {});
+    const pdf = await documentPdf(record);
+    const instruction = pdf
+      ? "The method's full PDF is attached. Treat its text as the source of truth."
+      : "The method's PDF could not be read, so only the recorded details below are available. " +
+        'Ask only what those details answer, and never invent clause numbers, limits or tolerances.';
+    const system =
+      'You write a five-question knowledge test about one textile test method for a lab member. ' +
+      instruction +
+      ' Test what someone must understand before running the method: scope, principle, apparatus, ' +
+      'specimen, procedure, limits or tolerances, and reporting. Use exactly three multiple-choice ' +
+      'questions with four options each and two short-answer questions. Ask about different parts ' +
+      'of the method, never repeat a question, and ask nothing the source does not answer. ' +
+      'Ask in English and answer with JSON only, shaped exactly like ' +
+      '{"questions":[{"type":"choice","prompt":"...","options":["...","...","...","..."],' +
+      '"answerIndex":0,"explanation":"..."},' +
+      '{"type":"short","prompt":"...","answer":"...","accept":["..."],"explanation":"..."}]}. ' +
+      'answerIndex is the 0-based index of the correct option. For a short answer, answer is the ' +
+      'expected answer in a few words and accept lists up to five other forms that are also ' +
+      'correct. explanation says why the answer is right, in one or two sentences.\n\n' +
+      `Method: ${method.title}` +
+      (method.name && method.name !== method.title ? ` — ${method.name}` : '') +
+      '\n' +
+      (context || 'No further details were recorded for this method.');
+
+    const parts = [];
+    if (pdf) parts.push({ inline_data: { mime_type: 'application/pdf', data: pdf.data } });
+    // A fresh number in the request keeps two tests on the same method from being identical.
+    parts.push({ text: `Write the test now. Test number ${Math.floor(Math.random() * 1e9)}.` });
+
+    if (memberRecordId) askingMembers.add(memberRecordId);
+    try {
+      const answer = await geminiAnswer({
+        apiBase: config.geminiApiBase,
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel,
+        system,
+        contents: [{ role: 'user', parts }],
+        temperature: 1.0,
+        maxOutputTokens: 3000,
+        responseMimeType: 'application/json',
+      });
+      const questions = parseQuizQuestions(answer);
+      if (questions.length !== QUIZ_QUESTION_COUNT) {
+        throw new HttpError(
+          502,
+          'quiz_failed',
+          'The test could not be written from this method. Try again.',
+        );
+      }
+      return jsonResponse(
+        200,
+        {
+          methodId: recordId,
+          title: method.title,
+          questions,
+          groundedIn: pdf ? 'pdf' : 'metadata',
+          model: config.geminiModel,
+          usage: quota.summary,
+        },
+        quotaHeaders(level, quota.summary),
+      );
+    } catch (error) {
+      await refundAskQuota(memberRecordId, quota.usage);
+      throw error;
+    } finally {
+      if (memberRecordId) askingMembers.delete(memberRecordId);
+    }
   }
 
   /**
@@ -3569,6 +3800,12 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
     if (url.pathname === '/api/method-uploads') {
       if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Only POST is supported.');
       return submitMethodUpload(request);
+    }
+
+    // The method test: five questions about one method, written by Gemini (Pro and Max only).
+    if (url.pathname === '/api/documents/quiz') {
+      if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Only POST is supported.');
+      return generateQuiz(request);
     }
 
     // The "Ask AI" button: a member's question about one method, answered from that row.

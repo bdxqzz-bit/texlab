@@ -23,6 +23,7 @@ import com.bdx.texlab.data.MethodUpload
 import com.bdx.texlab.data.MembershipLevel
 import com.bdx.texlab.data.MemberStatus
 import com.bdx.texlab.data.MembershipResult
+import com.bdx.texlab.data.MethodQuizQuestion
 import com.bdx.texlab.data.ProxyClient
 import com.bdx.texlab.data.ProxyException
 import com.bdx.texlab.data.TestMethod
@@ -144,6 +145,27 @@ data class DocumentChatState(
     val sending: Boolean = false,
     val error: String? = null,
 )
+
+/**
+ * The method test opened from a method's detail screen: the five questions, the member's answers
+ * and the result once they are checked. [answers] is keyed by question id; a choice answer is the
+ * option's index as text, a short answer is what the member typed.
+ */
+data class MethodQuizState(
+    val methodId: String? = null,
+    val loading: Boolean = false,
+    val questions: List<MethodQuizQuestion> = emptyList(),
+    val answers: Map<Int, String> = emptyMap(),
+    val submitted: Boolean = false,
+    val error: String? = null,
+) {
+    val allAnswered: Boolean
+        get() = questions.isNotEmpty() && questions.all { answers[it.id]?.isNotBlank() == true }
+
+    val score: Int get() = questions.count { question ->
+        answers[question.id]?.let(question::accepts) == true
+    }
+}
 
 /**
  * The launch-time check against the proxy's `/api/app/latest` and the APK download that follows.
@@ -270,6 +292,8 @@ data class AppUiState(
     val admin: AdminUiState = AdminUiState(),
     /** The document assistant, when a method's detail screen has it open. */
     val chat: DocumentChatState = DocumentChatState(),
+    /** The five-question method test, when a method's detail screen has it open. */
+    val quiz: MethodQuizState = MethodQuizState(),
     /** A newer published build, when the proxy announces one. */
     val update: UpdateUiState = UpdateUiState(),
 ) {
@@ -1595,6 +1619,100 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             chat = state.chat.copy(
                                 sending = false,
                                 error = error.message ?: "The assistant could not answer. Try again.",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    // ------------------------------------------------------------------ method test
+
+    /**
+     * Opens the test for one method and asks the proxy to write it. Basic members are told the
+     * test belongs to Pro and Max here; the Worker enforces the same rule even with a patched APK.
+     */
+    fun openMethodQuiz(method: TestMethod) {
+        _state.value.quota?.level?.let { level ->
+            if (level == MembershipLevel.BASIC) {
+                _state.update {
+                    it.copy(
+                        message = "The method test is available on Pro and Max memberships. " +
+                            "Open Upgrade to see the plans.",
+                    )
+                }
+                return
+            }
+        }
+        _state.update { it.copy(quiz = MethodQuizState(methodId = method.id, loading = true)) }
+        loadQuiz(method.id)
+    }
+
+    fun closeMethodQuiz() {
+        _state.update { it.copy(quiz = MethodQuizState()) }
+    }
+
+    /** Records one answer; a choice answer arrives as the option index, as text. */
+    fun setQuizAnswer(questionId: Int, answer: String) {
+        _state.update { state ->
+            if (state.quiz.submitted) return@update state
+            state.copy(
+                quiz = state.quiz.copy(answers = state.quiz.answers + (questionId to answer)),
+            )
+        }
+    }
+
+    /** Grades the answers locally against the key that came with the questions. */
+    fun submitMethodQuiz() {
+        _state.update { state ->
+            if (!state.quiz.allAnswered) state
+            else state.copy(quiz = state.quiz.copy(submitted = true))
+        }
+    }
+
+    /** Writes a fresh test on the same method. */
+    fun retryMethodQuiz() {
+        val methodId = _state.value.quiz.methodId ?: return
+        _state.update {
+            it.copy(
+                quiz = it.quiz.copy(
+                    loading = true,
+                    questions = emptyList(),
+                    answers = emptyMap(),
+                    submitted = false,
+                    error = null,
+                ),
+            )
+        }
+        loadQuiz(methodId)
+    }
+
+    private fun loadQuiz(methodId: String) {
+        viewModelScope.launch {
+            runCatching { proxyClient.generateMethodQuiz(methodId) }
+                .onSuccess { quiz ->
+                    applyAskUsage(quiz.asksLimit, quiz.asksUsed)
+                    _state.update { state ->
+                        if (state.quiz.methodId != methodId) state
+                        else state.copy(
+                            quiz = state.quiz.copy(
+                                loading = false,
+                                questions = quiz.questions,
+                                answers = emptyMap(),
+                                submitted = false,
+                                error = null,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    (error as? ProxyException)?.quota?.let(::applyQuota)
+                    _state.update { state ->
+                        if (state.quiz.methodId != methodId) state
+                        else state.copy(
+                            quiz = state.quiz.copy(
+                                loading = false,
+                                error = error.message ?: "The test could not be written. Try again.",
                             ),
                         )
                     }

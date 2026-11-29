@@ -91,6 +91,92 @@ data class UsageQuota(
     val canAsk: Boolean get() = asksLeft > 0
 }
 
+/** How one method-test question is answered. */
+enum class QuizQuestionType { CHOICE, SHORT }
+
+/**
+ * One question of a method test. A [QuizQuestionType.CHOICE] question carries [options] and the
+ * index of the right one; a [QuizQuestionType.SHORT] question carries the expected [answer] and the
+ * other forms in [accept] that also count. The Worker writes the test and sends the key with it,
+ * so grading needs no second AI call.
+ */
+data class MethodQuizQuestion(
+    val id: Int,
+    val type: QuizQuestionType,
+    val prompt: String,
+    val options: List<String> = emptyList(),
+    val answerIndex: Int = -1,
+    val answer: String = "",
+    val accept: List<String> = emptyList(),
+    val explanation: String = "",
+) {
+    val isChoice: Boolean get() = type == QuizQuestionType.CHOICE
+
+    /** The right option's text, for the answer line after grading. */
+    val correctAnswer: String
+        get() = if (isChoice) options.getOrElse(answerIndex) { "" } else answer
+
+    /** True when [response] is the chosen option's index or an accepted short answer. */
+    fun accepts(response: String): Boolean {
+        if (isChoice) return response.trim().toIntOrNull() == answerIndex
+        val given = quizWords(response)
+        if (given.isEmpty()) return false
+        return (accept + answer)
+            .map(::quizWords)
+            .filter { it.isNotEmpty() }
+            .any { expected -> quizWordsMatch(given, expected) }
+    }
+}
+
+/** A five-question test about one method, plus the Ask AI counters it charged. */
+data class MethodQuiz(
+    val methodId: String,
+    val questions: List<MethodQuizQuestion> = emptyList(),
+    val asksLimit: Int = 0,
+    val asksUsed: Int = 0,
+)
+
+/** Words that never change an answer's meaning, so "the cellulose" still answers "cellulose". */
+private val QUIZ_FILLER_WORDS = setOf(
+    "a", "an", "the", "of", "in", "on", "is", "are", "it", "its", "and", "or", "to",
+    "that", "this", "be", "as",
+)
+
+/** Words that turn an answer into its opposite, so an answer carrying one is never accepted. */
+private val QUIZ_NEGATIONS = setOf(
+    "not", "no", "never", "none", "nor", "neither", "cannot", "cant", "dont", "doesnt",
+    "isnt", "except", "without", "non", "incorrect", "wrong", "false",
+)
+
+/** The words of an answer: lower case, punctuation split, filler dropped, plurals folded. */
+private fun quizWords(raw: String): List<String> =
+    raw.lowercase(Locale.US)
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotEmpty() && it !in QUIZ_FILLER_WORDS }
+        .map(::quizSingular)
+
+private fun quizSingular(word: String): String =
+    if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss") && !word.endsWith("us")) {
+        word.dropLast(1)
+    } else {
+        word
+    }
+
+/**
+ * True when [given] says what [expected] says. A couple of extra words still count ("cotton
+ * fibres" answers "cotton"), but no word that negates it: "not cellulose" is not "cellulose".
+ */
+private fun quizWordsMatch(given: List<String>, expected: List<String>): Boolean {
+    val givenSet = given.toSet()
+    val expectedSet = expected.toSet()
+    if (givenSet == expectedSet) return true
+    // Spacing variants: "sulphuric acid" and "sulphuricacid".
+    if (given.joinToString("") == expected.joinToString("")) return true
+    val extra = (givenSet - expectedSet) + (expectedSet - givenSet)
+    val oneCoversTheOther = givenSet.containsAll(expectedSet) || expectedSet.containsAll(givenSet)
+    return oneCoversTheOther && extra.size <= 2 && extra.none { it in QUIZ_NEGATIONS }
+}
+
 /** Result of asking the proxy for the signed-in Google account's membership. */
 sealed interface MembershipResult {
     data class Approved(

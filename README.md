@@ -180,6 +180,7 @@ is `Admin`, `Administrator`, `Owner` or `Manager`):
 | --- | --- |
 | `POST /api/messages` | `{kind, subject, message, appVersion, device}` — stores one report or request from the signed-in member in the Messages table |
 | `POST /api/documents/ask` | `{methodId, question, history}` — answers a question about that method with Gemini, grounded in its attached PDF and, when paired, its counterpart's PDF; returns `provider`, `usingOwnKey`, `groundedIn`, `comparison` and the day's `usage` |
+| `POST /api/documents/quiz` | `{methodId}` — writes a five-question test on that method with Gemini, grounded in its PDF; Pro and Max only (`403 level_required` otherwise), charged as one Ask AI question; returns `questions` (three multiple-choice with `options`/`answerIndex`, two short with `answer`/`accept`), `groundedIn` and the day's `usage` |
 | `GET /api/ai/provider` | The Max member's own AI provider: the providers on offer, the saved provider/model and the key's last four characters, never the key |
 | `PUT /api/ai/provider` | `{provider, apiKey, model}` — `provider` is `gemini`, `openai` or `xai`; checks the key with the provider's model list, then saves it (Max only, otherwise `403 max_only`; a key the provider refuses answers `400 ai_key_rejected` and is not stored). An empty `model` takes the provider's default |
 | `DELETE /api/ai/provider` | Forgets the saved key, so Ask AI answers on the lab's Gemini key again |
@@ -305,6 +306,17 @@ reset at 00:00 UTC. A question is reserved before the Gemini call and refunded i
 On top of that, the question goes through a per-isolate sliding-minute cap (`GEMINI_RPM`, default
 10) and one in-flight question per member, so the free tier's rate limit is not tripped and the
 key cannot be spammed; a refused call returns `429 assistant_busy` with `Retry-After`.
+
+**Testing your knowledge of a method.** Every method's detail screen has a **Test your knowledge**
+button. It asks `POST /api/documents/quiz`, which sends the method's PDF to Gemini and asks for a
+fresh five-question test: three multiple-choice questions with four options each and two
+short-answer questions, all about that document's scope, procedure, limits and reporting. The
+answer key travels back with the questions and the app grades the answers on the phone, so one
+test costs one Gemini call and nothing is stored; the screen then shows the score, the right answer
+for every miss and a one-line explanation, plus **Another test** for a fresh set. The test is a
+**Pro and Max** feature: Basic members are told to upgrade, and the Worker refuses them with
+`403 level_required` before calling Gemini. A test is charged as one of the member's daily Ask AI
+questions (refunded if generation fails), so the same allowance and `GEMINI_RPM` gate apply.
 
 **Sending from the app.** The console is built into the app: a member whose `Role` is one of the
 admin roles gets a console icon in the home screen's top bar, and every other role never sees it

@@ -270,6 +270,12 @@ private fun MemberArea(state: AppUiState, viewModel: AppViewModel) {
                 onAskAi = { method?.let(viewModel::openDocumentChat) },
                 onDismissChat = viewModel::closeDocumentChat,
                 onAskDocument = viewModel::askDocument,
+                quiz = state.quiz,
+                onOpenQuiz = { method?.let(viewModel::openMethodQuiz) },
+                onDismissQuiz = viewModel::closeMethodQuiz,
+                onAnswerQuiz = viewModel::setQuizAnswer,
+                onSubmitQuiz = viewModel::submitMethodQuiz,
+                onRetryQuiz = viewModel::retryMethodQuiz,
             )
         }
 

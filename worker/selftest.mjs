@@ -256,6 +256,70 @@ const stub = http.createServer((req, res) => {
       if (JSON.stringify(parsed).includes('FAILME')) {
         return send(500, { error: { message: 'upstream exploded' } });
       }
+      // The method test asks for five questions as JSON; the admin console's AI review asks for
+      // one analysis object; everything else is a prose answer.
+      if (
+        String(parsed?.system_instruction?.parts?.[0]?.text || '').includes(
+          'five-question knowledge test',
+        )
+      ) {
+        return send(200, {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      questions: [
+                        {
+                          type: 'choice',
+                          prompt: 'What does ISO 1833-17 determine?',
+                          options: [
+                            'Cellulose fibre mixtures',
+                            'Colour fastness',
+                            'Tensile strength',
+                            'Dimensional change',
+                          ],
+                          answerIndex: 0,
+                          explanation: 'The scope names cellulose fibre mixtures.',
+                        },
+                        {
+                          type: 'choice',
+                          prompt: 'Which reagent suits the method?',
+                          options: ['Sulphuric acid', 'Soap', 'Water', 'Salt'],
+                          answerIndex: 0,
+                          explanation: 'The method uses sulphuric acid.',
+                        },
+                        {
+                          type: 'choice',
+                          prompt: 'What is recorded after the test?',
+                          options: ['Mass', 'Colour', 'Length', 'Width'],
+                          answerIndex: 0,
+                          explanation: 'The result is a mass percentage.',
+                        },
+                        {
+                          type: 'short',
+                          prompt: 'What kind of fibre mixture is covered?',
+                          answer: 'cellulose',
+                          accept: ['cellulose mixtures', 'cellulose fibres'],
+                          explanation: 'The scope names cellulose fibre mixtures.',
+                        },
+                        {
+                          type: 'short',
+                          prompt: 'How many specimens are weighed?',
+                          answer: 'five',
+                          accept: ['5'],
+                          explanation: 'The method uses five specimens.',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      }
       // The admin console's AI review asks for a JSON answer; the question assistant gets prose.
       if (JSON.stringify(parsed).includes('methodName')) {
         return send(200, {
@@ -1188,6 +1252,48 @@ await check('the daily Ask AI allowance is charged, then refuses further questio
   assert.equal(body.kind, 'ask');
   assert.equal(body.usage.asksRemaining, 0);
   assert.ok(body.message.includes('Ask AI'), body.message);
+});
+
+await check('the method test is limited to Pro and Max members', async () => {
+  const basic = await call('/api/documents/quiz', {
+    token: mintToken({ email: 'exhausted@example.com' }),
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA' },
+  });
+  assert.equal(basic.status, 403, JSON.stringify(basic.body));
+  assert.equal(basic.body.error, 'level_required');
+  assert.ok(basic.body.message.includes('Pro and Max'), basic.body.message);
+
+  const anonymous = await call('/api/documents/quiz', {
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA' },
+  });
+  assert.equal(anonymous.status, 401);
+});
+
+await check('the method test writes five questions from the method own document', async () => {
+  const row = [...members.values()].find((entry) => entry.fields.Email === 'member@example.com');
+  const before = row.fields['Ask AI today'];
+  const { status, body } = await call('/api/documents/quiz', {
+    token: memberToken,
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA' },
+  });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.questions.length, 5);
+  assert.deepEqual(body.questions.map((question) => question.id), [1, 2, 3, 4, 5]);
+  assert.equal(body.groundedIn, 'pdf', 'the test must be written from the attached PDF');
+  const choice = body.questions.find((question) => question.type === 'choice');
+  assert.equal(choice.options.length, 4);
+  assert.ok(choice.answerIndex >= 0 && choice.answerIndex < 4);
+  const short = body.questions.find((question) => question.type === 'short');
+  assert.ok(short.answer);
+  assert.ok(short.accept.includes(short.answer), 'the answer must also be an accepted form');
+  assert.equal(row.fields['Ask AI today'], before + 1, 'one test counts as one Ask AI question');
+  const sent = geminiCalls.at(-1);
+  assert.equal(sent.body.generationConfig.responseMimeType, 'application/json');
+  assert.equal(sent.body.contents[0].parts[0].inline_data.mime_type, 'application/pdf');
+  assert.ok(!JSON.stringify(body).includes('test-gemini-key'), 'the key must never be returned');
 });
 
 await check('a burst is held below the Gemini per-minute cap', async () => {
