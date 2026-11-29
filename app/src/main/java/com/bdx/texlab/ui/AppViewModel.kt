@@ -12,6 +12,7 @@ import com.bdx.texlab.BuildConfig
 import com.bdx.texlab.auth.AuthRepository
 import com.bdx.texlab.auth.friendlyAuthMessage
 import com.bdx.texlab.data.AdminMember
+import com.bdx.texlab.data.AiProviderInfo
 import com.bdx.texlab.data.AdminRole
 import com.bdx.texlab.data.AdminSendResult
 import com.bdx.texlab.data.AdminTarget
@@ -1527,6 +1528,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    // --------------------------------------------------------- own AI provider (Max)
+
+    /** The member's own AI provider, as the proxy holds it. Read when the screen opens. */
+    suspend fun aiProvider(): AiProviderInfo = proxyClient.aiProvider()
+
+    /** Saves the provider and key; the proxy refuses any level but Max. */
+    suspend fun saveAiProvider(provider: String, model: String, apiKey: String): AiProviderInfo =
+        proxyClient.saveAiProvider(provider = provider, apiKey = apiKey, model = model)
+
+    /** Removes the saved key, so Ask AI answers on the lab's own Gemini key again. */
+    suspend fun removeAiProvider(): AiProviderInfo = proxyClient.removeAiProvider()
 
     // ------------------------------------------------------------- document assistant
 

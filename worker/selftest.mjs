@@ -120,6 +120,10 @@ let uploadedAttachment = null;
 const writes = [];
 /** Every generateContent call the Worker made, so the prompt can be asserted on. */
 const geminiCalls = [];
+/** Chat Completions calls a Max member's own OpenAI or xAI key produced. */
+const chatCalls = [];
+/** Key checks the Worker made while saving a member's own provider (a model-list read). */
+const modelChecks = [];
 /** Method rows the admin console published from an approved upload: id -> { table, record }. */
 const createdMethods = new Map();
 let nextRecord = 1;
@@ -206,6 +210,37 @@ const stub = http.createServer((req, res) => {
       }
       return send(200, { id: attachment.id, url: attachment.url });
     });
+  }
+
+  if (url.pathname.startsWith('/openai/') || url.pathname.startsWith('/xai/')) {
+    const auth = String(req.headers.authorization || '');
+    if (req.method === 'GET' && url.pathname.endsWith('/models')) {
+      modelChecks.push({ path: url.pathname, auth });
+      if (auth.includes('bad-key')) {
+        return send(401, { error: { message: 'Incorrect API key provided' } });
+      }
+      return send(200, { data: [{ id: 'gpt-6.2-sol' }, { id: 'grok-4.7' }] });
+    }
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    return req.on('end', () => {
+      const parsed = JSON.parse(raw || '{}');
+      chatCalls.push({ path: url.pathname, auth: req.headers.authorization, body: parsed });
+      if (String(req.headers.authorization || '').includes('bad-key')) {
+        return send(401, { error: { message: 'Incorrect API key provided' } });
+      }
+      return send(200, {
+        choices: [{ message: { role: 'assistant', content: 'Grok says: this method covers wool blends.' } }],
+      });
+    });
+  }
+
+  if (url.pathname === '/gemini/models' && req.method === 'GET') {
+    const key = String(req.headers['x-goog-api-key'] || '');
+    modelChecks.push({ path: url.pathname, auth: key });
+    // The real API answers 400 API_KEY_INVALID for a key it will not take.
+    if (key.includes('bad-key')) return send(400, { error: { message: 'API key not valid' } });
+    return send(200, { models: [{ name: 'models/gemini-test' }] });
   }
 
   if (url.pathname.startsWith('/gemini/models/')) {
@@ -396,6 +431,9 @@ const inviteKv = (() => {
     async put(key, value) {
       store.set(key, String(value));
     },
+    async delete(key) {
+      store.delete(key);
+    },
   };
 })();
 
@@ -417,6 +455,8 @@ const env = {
   GEMINI_API_KEY: 'test-gemini-key',
   GEMINI_MODEL: 'gemini-test',
   GEMINI_API_BASE: `${origin}/gemini`,
+  OPENAI_API_BASE: `${origin}/openai`,
+  XAI_API_BASE: `${origin}/xai`,
   GEMINI_RPM: '100',
   AIRTABLE_UPLOADS_TABLE: 'Method uploads',
   AIRTABLE_CONTENT_API: `${origin}/content`,
@@ -1893,6 +1933,135 @@ await check('AI review reports a missing Gemini key instead of failing silently'
   const body = await response.json();
   assert.equal(response.status, 503, JSON.stringify(body));
   assert.equal(body.error, 'gemini_not_configured');
+});
+
+// ---------------------------------------------------------------------------
+// A Max member's own AI provider: Gemini, OpenAI or Grok on their own key
+// ---------------------------------------------------------------------------
+
+await check('only a Max member may save an AI provider key', async () => {
+  const token = mintToken({ email: 'pro@example.com' });
+  const { status, body } = await call('/api/ai/provider', {
+    token,
+    method: 'PUT',
+    body: { provider: 'xai', apiKey: 'xai-pro-key-123456' },
+  });
+  assert.equal(status, 403);
+  assert.equal(body.error, 'max_only');
+});
+
+await check('a Max member saves a provider and the key is never sent back', async () => {
+  const put = await call('/api/ai/provider', {
+    token: memberToken,
+    method: 'PUT',
+    body: { provider: 'xai', apiKey: 'xai-max-secret-123456', model: '' },
+  });
+  assert.equal(put.status, 200, JSON.stringify(put.body));
+  assert.equal(put.body.configured.provider, 'xai');
+  assert.equal(put.body.configured.model, 'grok-4.7', 'an empty model takes the provider default');
+  assert.ok(!JSON.stringify(put.body).includes('xai-max-secret-123456'), 'the key must never come back');
+  const checked = modelChecks.at(-1);
+  assert.equal(checked.path, '/xai/models', 'saving asks xAI whether it accepts the key');
+  assert.equal(checked.auth, 'Bearer xai-max-secret-123456');
+
+  const get = await call('/api/ai/provider', { token: memberToken });
+  assert.equal(get.status, 200);
+  assert.equal(get.body.canSet, true);
+  assert.equal(get.body.configured.keyPreview, '…3456');
+  assert.deepEqual(
+    get.body.providers.map((entry) => entry.id),
+    ['gemini', 'openai', 'xai'],
+    'Gemini, OpenAI and Grok are offered',
+  );
+  assert.ok(!JSON.stringify(get.body).includes('xai-max-secret-123456'));
+});
+
+await check('a key the provider rejects is refused and not stored', async () => {
+  const put = await call('/api/ai/provider', {
+    token: memberToken,
+    method: 'PUT',
+    body: { provider: 'openai', apiKey: 'bad-key-000000' },
+  });
+  assert.equal(put.status, 400, JSON.stringify(put.body));
+  assert.equal(put.body.error, 'ai_key_rejected');
+  assert.ok(put.body.message.includes('OpenAI'), put.body.message);
+  const get = await call('/api/ai/provider', { token: memberToken });
+  assert.equal(get.body.configured.provider, 'xai', 'the earlier good key must survive a bad save');
+  assert.equal(get.body.configured.keyPreview, '…3456');
+});
+
+await check('a Gemini key is checked before it is saved too', async () => {
+  const put = await call('/api/ai/provider', {
+    token: memberToken,
+    method: 'PUT',
+    body: { provider: 'gemini', apiKey: 'bad-key-000000' },
+  });
+  assert.equal(put.status, 400, JSON.stringify(put.body));
+  assert.equal(put.body.error, 'ai_key_rejected');
+  assert.equal(modelChecks.at(-1).path, '/gemini/models');
+  assert.equal(modelChecks.at(-1).auth, 'bad-key-000000', "Gemini's key travels in its own header");
+});
+
+await check('Ask AI answers on the Max member own provider, from the recorded details', async () => {
+  const before = geminiCalls.length;
+  const { status, body } = await call('/api/documents/ask', {
+    token: memberToken,
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA', question: 'Which fibres does this cover?' },
+  });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.provider, 'xai');
+  assert.equal(body.model, 'grok-4.7');
+  assert.equal(body.usingOwnKey, true);
+  assert.equal(body.groundedIn, 'metadata', 'Grok cannot be handed the PDF');
+  assert.equal(body.answer, 'Grok says: this method covers wool blends.');
+  assert.equal(geminiCalls.length, before, "the lab's Gemini key must not be used");
+
+  const sent = chatCalls.at(-1);
+  assert.equal(sent.path, '/xai/chat/completions');
+  assert.equal(sent.auth, 'Bearer xai-max-secret-123456', "the member's key must be the bearer token");
+  assert.ok(sent.body.messages[0].content.includes('ISO 1833-17'));
+  assert.ok(
+    sent.body.messages[0].content.includes('could not be read'),
+    'the prompt must say the PDF is unavailable to this provider',
+  );
+  assert.equal(sent.body.messages.at(-1).content, 'Which fibres does this cover?');
+});
+
+await check('a provider key revoked after saving is reported plainly', async () => {
+  // Written straight to KV, as if the key had been revoked at the provider since it was saved.
+  await inviteKv.put(
+    'ai:member:member@example.com',
+    JSON.stringify({
+      provider: 'openai',
+      model: 'gpt-6.2-sol',
+      key: 'bad-key-000000',
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  const { status, body } = await call('/api/documents/ask', {
+    token: memberToken,
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA', question: 'Any limits?' },
+  });
+  assert.equal(status, 502);
+  assert.equal(body.error, 'ai_key_rejected');
+  assert.ok(body.message.includes('OpenAI'), body.message);
+});
+
+await check('removing the provider returns the member to the lab key', async () => {
+  const removed = await call('/api/ai/provider', { token: memberToken, method: 'DELETE' });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.equal(removed.body.configured, null);
+
+  const { status, body } = await call('/api/documents/ask', {
+    token: memberToken,
+    method: 'POST',
+    body: { methodId: 'recAAAAAAAAAAAAAA', question: 'Still there?' },
+  });
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.provider, 'gemini');
+  assert.equal(body.usingOwnKey, false);
 });
 
 stub.close();

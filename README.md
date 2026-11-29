@@ -179,7 +179,10 @@ is `Admin`, `Administrator`, `Owner` or `Manager`):
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/messages` | `{kind, subject, message, appVersion, device}` — stores one report or request from the signed-in member in the Messages table |
-| `POST /api/documents/ask` | `{methodId, question, history}` — answers a question about that method with Gemini, grounded in its attached PDF and, when paired, its counterpart's PDF; returns `groundedIn`, `comparison` and the day's `usage` |
+| `POST /api/documents/ask` | `{methodId, question, history}` — answers a question about that method with Gemini, grounded in its attached PDF and, when paired, its counterpart's PDF; returns `provider`, `usingOwnKey`, `groundedIn`, `comparison` and the day's `usage` |
+| `GET /api/ai/provider` | The Max member's own AI provider: the providers on offer, the saved provider/model and the key's last four characters, never the key |
+| `PUT /api/ai/provider` | `{provider, apiKey, model}` — `provider` is `gemini`, `openai` or `xai`; checks the key with the provider's model list, then saves it (Max only, otherwise `403 max_only`; a key the provider refuses answers `400 ai_key_rejected` and is not stored). An empty `model` takes the provider's default |
+| `DELETE /api/ai/provider` | Forgets the saved key, so Ask AI answers on the lab's Gemini key again |
 | `GET /api/notifications/me` | The signed-in member's own push state (token shown as a short preview) |
 | `POST /api/notifications/register` | `{token, appId}` — stores this device on the member's row |
 | `POST /api/notifications/unregister` | Clears the device from the row (switch off / sign out) |
@@ -281,6 +284,20 @@ request, so a counterpart is compared from its recorded details when the two PDF
 `GEMINI_MODEL` (default `gemini-3.1-flash-lite`) picks the model; older flash models such as
 `gemini-2.5-flash` are retired for new API keys. Only the last eight chat turns are
 replayed to the model, and a question is capped at 1000 characters.
+
+**Your own AI provider (Max).** A Max member can answer Ask AI on their own key instead of the
+lab's, from **AI provider** in the home screen's corner menu: Gemini, OpenAI or Grok (xAI). The
+key is sent once to `PUT /api/ai/provider`, which first reads the provider's model list with it so
+a mistyped key is refused on the AI provider screen (`400 ai_key_rejected`, nothing stored) rather
+than failing in a later chat; an accepted key is kept in the `INVITES` KV namespace under
+`ai:member:<email>`; no endpoint ever returns it, only its last four characters, and
+`DELETE /api/ai/provider` removes it. Ask AI uses the saved provider for that member and the lab's
+`GEMINI_API_KEY` for everyone else. Only Gemini is handed the method's PDF — OpenAI and Grok speak
+the same Chat Completions API and answer from the row's recorded details, which the screen says
+plainly. A question still counts against the member's daily Ask AI allowance, but the lab-key
+rate gate (`GEMINI_RPM`) is skipped, because the key being limited would be the member's own. A
+key the provider rejects answers `502 ai_key_rejected` so the member knows to replace it;
+`OPENAI_API_BASE` and `XAI_API_BASE` vars can point the two adapters elsewhere.
 
 **Ask AI limits.** Each level gets a daily number of questions — Basic 5, Pro 20, Max 40 —
 counted in the `Ask AI today` column on the member row next to the view and download counters,

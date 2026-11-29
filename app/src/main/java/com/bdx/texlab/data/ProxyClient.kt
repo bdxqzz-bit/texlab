@@ -177,6 +177,37 @@ data class DocumentAnswer(
 )
 
 @Serializable
+private data class AiProviderBody(
+    val provider: String,
+    val apiKey: String,
+    val model: String = "",
+)
+
+@Serializable
+private data class AiProviderOptionDto(
+    val id: String = "",
+    val label: String = "",
+    val hint: String = "",
+    val readsPdf: Boolean = false,
+)
+
+@Serializable
+private data class AiProviderConfigDto(
+    val provider: String = "",
+    val model: String = "",
+    val keyPreview: String = "",
+    val updatedAt: String = "",
+)
+
+@Serializable
+private data class AiProviderResponse(
+    val providers: List<AiProviderOptionDto> = emptyList(),
+    val configured: AiProviderConfigDto? = null,
+    val canSet: Boolean = false,
+    val kvReady: Boolean = true,
+)
+
+@Serializable
 private data class AdminMembersResponse(val members: List<AdminMemberDto> = emptyList())
 
 @Serializable
@@ -630,6 +661,38 @@ class ProxyClient(
     }
 
     /**
+     * A Max member's own AI provider for the Ask AI button, as the proxy holds it. Only the last
+     * four characters of a saved key are ever returned.
+     */
+    suspend fun aiProvider(): AiProviderInfo = withContext(Dispatchers.IO) {
+        http.newCall(request("/api/ai/provider")).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw ProxyException(describe(response.code, body), response.code)
+            json.decodeFromString<AiProviderResponse>(body).toAiProviderInfo()
+        }
+    }
+
+    /** Saves the member's own provider; the proxy refuses anything but a Max membership. */
+    suspend fun saveAiProvider(
+        provider: String,
+        apiKey: String,
+        model: String,
+    ): AiProviderInfo = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(
+            AiProviderBody.serializer(),
+            AiProviderBody(provider = provider, apiKey = apiKey, model = model),
+        )
+        val raw = send("/api/ai/provider", payload, "PUT")
+        json.decodeFromString<AiProviderResponse>(raw).toAiProviderInfo()
+    }
+
+    /** Forgets the saved key; Ask AI goes back to the lab's own Gemini key. */
+    suspend fun removeAiProvider(): AiProviderInfo = withContext(Dispatchers.IO) {
+        val raw = send("/api/ai/provider", "", "DELETE")
+        json.decodeFromString<AiProviderResponse>(raw).toAiProviderInfo()
+    }
+
+    /**
      * The admin console's member list. The proxy refuses every account whose role is not an admin
      * role, so an ordinary member cannot reach this even with a patched APK.
      */
@@ -766,6 +829,27 @@ class ProxyClient(
         else -> error.message ?: "Could not check membership."
     }
 }
+
+private fun AiProviderResponse.toAiProviderInfo() = AiProviderInfo(
+    options = providers.map { dto ->
+        AiProviderOption(
+            id = dto.id,
+            label = dto.label.ifBlank { dto.id },
+            modelHint = dto.hint,
+            readsPdf = dto.readsPdf,
+        )
+    },
+    configured = configured?.let { dto ->
+        AiProviderConfig(
+            provider = dto.provider,
+            model = dto.model,
+            keyPreview = dto.keyPreview,
+            updatedAt = dto.updatedAt,
+        )
+    },
+    canSet = canSet,
+    kvReady = kvReady,
+)
 
 private fun UsageDto.toQuota(level: String?) = UsageQuota(
     level = MembershipLevel.from(level),

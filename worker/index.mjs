@@ -293,6 +293,19 @@ export const UPLOAD_FIELDS = {
 /** A new upload starts here; an admin moves it to `Approved` (with Days) or `Rejected`. */
 export const UPLOAD_NEW_STATUS = 'Pending';
 
+/**
+ * AI providers a Max member can plug their own key into. The key is kept in the INVITES KV
+ * namespace under `ai:member:<email>` and is never returned to any client; the document
+ * assistant uses it instead of the Worker's own Gemini key. Only Gemini can be handed the
+ * method's PDF, so the other two answer from the recorded details.
+ */
+export const AI_PROVIDER_IDS = ['gemini', 'openai', 'xai'];
+export const AI_PROVIDERS = {
+  gemini: { label: 'Google Gemini', hint: 'gemini-3.1-flash-lite', readsPdf: true },
+  openai: { label: 'OpenAI', hint: 'gpt-6.2-sol', readsPdf: false },
+  xai: { label: 'Grok (xAI)', hint: 'grok-4.7', readsPdf: false },
+};
+
 /** The most one upload may carry. Airtable's attachment limit is 5 MB per file. */
 export const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -636,6 +649,10 @@ export function readConfig(env = {}) {
     geminiApiKey: String(env.GEMINI_API_KEY || '').trim(),
     geminiModel: String(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim(),
     geminiApiBase: String(env.GEMINI_API_BASE || DEFAULT_GEMINI_API_BASE).replace(/\/+$/, ''),
+    // Max members may answer Ask AI on their own key. OpenAI and xAI share the Chat Completions
+    // shape, so one adapter serves both; the bases are overridable for the selftest stub.
+    openaiApiBase: String(env.OPENAI_API_BASE || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+    xaiApiBase: String(env.XAI_API_BASE || 'https://api.x.ai/v1').replace(/\/+$/, ''),
     geminiRpm: positiveInt(env.GEMINI_RPM, DEFAULT_GEMINI_RPM),
     appVersionCode: positiveInt(env.APP_VERSION_CODE, 2),
     appVersionName: String(env.APP_VERSION_NAME || '1.1').trim(),
@@ -1659,6 +1676,174 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
     };
     membershipCache.set(email, entry);
     return entry;
+  }
+
+  // ---------------------------------------------------------------- own AI provider (Max)
+
+  const aiKeyFor = (email) => `ai:member:${String(email || '').trim().toLowerCase()}`;
+
+  /** What a provider falls back to when the member leaves the model empty. */
+  function aiDefaultModel(provider) {
+    if (provider === 'gemini') return config.geminiModel;
+    return AI_PROVIDERS[provider]?.hint || '';
+  }
+
+  /** The stored row for a member's own provider, key and all. Never leaves the Worker. */
+  async function readMemberAiValue(email) {
+    if (!inviteKv || typeof inviteKv.get !== 'function') return null;
+    try {
+      const value = await readInviteJson(aiKeyFor(email));
+      const provider = String(value?.provider || '').trim().toLowerCase();
+      const key = String(value?.key || '').trim();
+      if (!AI_PROVIDER_IDS.includes(provider) || !key) return null;
+      return {
+        provider,
+        key,
+        model: String(value?.model || '').trim() || aiDefaultModel(provider),
+        updatedAt: String(value?.updatedAt || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** A key as the app may see it: the last four characters and nothing else. */
+  const maskKey = (key) => `…${String(key || '').slice(-4)}`;
+
+  /** GET/PUT/DELETE /api/ai/provider — the member's own provider, for the Ask AI button. */
+  function aiProviderPayload(membership, stored) {
+    return {
+      providers: AI_PROVIDER_IDS.map((id) => ({
+        id,
+        label: AI_PROVIDERS[id].label,
+        hint: aiDefaultModel(id),
+        readsPdf: AI_PROVIDERS[id].readsPdf,
+      })),
+      configured: stored
+        ? {
+            provider: stored.provider,
+            model: stored.model,
+            keyPreview: maskKey(stored.key),
+            updatedAt: stored.updatedAt,
+          }
+        : null,
+      canSet: membership.level === 'max',
+      level: membership.level,
+      kvReady: Boolean(inviteKv && typeof inviteKv.get === 'function'),
+    };
+  }
+
+  async function aiProviderStatus(request) {
+    const { identity, membership } = await requireMember(request);
+    const stored = await readMemberAiValue(identity.email);
+    return jsonResponse(200, aiProviderPayload(membership, stored), { Vary: 'Authorization' });
+  }
+
+  /**
+   * Asks the provider whether it accepts a key before it is stored, so a mistyped key is caught on
+   * the AI provider screen instead of failing later in a chat. A model list is read: it needs only
+   * the key, costs no tokens and all three providers answer it.
+   */
+  async function verifyProviderKey(provider, apiKey) {
+    const label = AI_PROVIDERS[provider]?.label || 'The AI provider';
+    const apiBase =
+      provider === 'gemini'
+        ? config.geminiApiBase
+        : provider === 'openai'
+          ? config.openaiApiBase
+          : config.xaiApiBase;
+    const headers =
+      provider === 'gemini'
+        ? { 'x-goog-api-key': apiKey }
+        : { Authorization: `Bearer ${apiKey}` };
+    let response;
+    try {
+      response = await fetchImpl(`${apiBase}/models`, { method: 'GET', headers });
+    } catch {
+      throw new HttpError(
+        502,
+        'ai_verify_unreachable',
+        `Could not reach ${label} to check the key. Try again.`,
+      );
+    }
+    let body = {};
+    try {
+      body = await response.json();
+    } catch {
+      body = {};
+    }
+    // OpenAI and xAI answer 401, Gemini 400 ("API key not valid") for a key it will not take.
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      (provider === 'gemini' && response.status === 400)
+    ) {
+      throw new HttpError(
+        400,
+        'ai_key_rejected',
+        `${label} did not accept that API key. Check the key and paste it again.`,
+        { payload: { status: response.status } },
+      );
+    }
+    if (response.status === 429) throw assistantBusy();
+    if (!response.ok) {
+      const detail = String(body?.error?.message || '').slice(0, 300);
+      throw new HttpError(
+        502,
+        'ai_verify_failed',
+        detail
+          ? `${label} could not check the key: ${detail}`
+          : `${label} could not check the key (HTTP ${response.status}).`,
+        { payload: { status: response.status } },
+      );
+    }
+  }
+
+  async function saveAiProvider(request) {
+    const { identity, membership } = await requireMember(request);
+    if (membership.level !== 'max') {
+      throw new HttpError(
+        403,
+        'max_only',
+        'Using your own AI provider is a Max feature. Upgrade to Max to add a key.',
+      );
+    }
+    const payload = await jsonBody(request);
+    const provider = String(payload?.provider || '').trim().toLowerCase();
+    if (!AI_PROVIDER_IDS.includes(provider)) {
+      throw new HttpError(400, 'bad_provider', `Choose one of: ${AI_PROVIDER_IDS.join(', ')}.`);
+    }
+    const key = String(payload?.apiKey || '').trim();
+    if (key.length < 8 || key.length > 300 || /\s/.test(key)) {
+      throw new HttpError(
+        400,
+        'bad_api_key',
+        'Paste the provider API key (8–300 characters, no spaces or line breaks).',
+      );
+    }
+    const model = String(payload?.model || '').trim();
+    if (model && (!/^[A-Za-z0-9._:/-]{1,120}$/.test(model))) {
+      throw new HttpError(400, 'bad_model', 'Use a model id such as gpt-6.2-sol or grok-4.7.');
+    }
+    // Nothing is written until the provider itself accepts the key.
+    await verifyProviderKey(provider, key);
+    const stored = {
+      provider,
+      model: model || aiDefaultModel(provider),
+      key,
+      updatedAt: new Date(now()).toISOString(),
+    };
+    await inviteStore().put(aiKeyFor(identity.email), JSON.stringify(stored));
+    return jsonResponse(200, aiProviderPayload(membership, stored), { Vary: 'Authorization' });
+  }
+
+  async function clearAiProvider(request) {
+    const { identity, membership } = await requireMember(request);
+    if (!inviteKv || typeof inviteKv.delete !== 'function') {
+      throw new HttpError(503, 'ai_keys_unavailable', 'AI provider keys are not configured on this server yet.');
+    }
+    await inviteKv.delete(aiKeyFor(identity.email));
+    return jsonResponse(200, aiProviderPayload(membership, null), { Vary: 'Authorization' });
   }
 
   // ---------------------------------------------------------------------------
@@ -2732,6 +2917,116 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
     }
   }
 
+  /** The 429 every provider turns into, so the app shows one message and refunds the question. */
+  function assistantBusy() {
+    return new HttpError(429, 'assistant_busy', 'The AI service is busy right now. Try again in a minute.', {
+      payload: { retryAfter: 60 },
+      headers: { 'Retry-After': '60' },
+    });
+  }
+
+  /** One Gemini generateContent call, answered as plain text. */
+  async function geminiAnswer({ apiBase, apiKey, model, system, contents }) {
+    const response = await fetchImpl(
+      `${apiBase}/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: system.slice(0, 20000) }] },
+          contents,
+          generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+        }),
+      },
+    );
+    const text = await response.text();
+    let body = {};
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = {};
+    }
+    // A 429 is not retried here: retrying is exactly what trips the limit. The member gets a
+    // short Retry-After and their reserved question back.
+    if (response.status === 429) throw assistantBusy();
+    if (!response.ok) {
+      const detail = String(body?.error?.message || '').slice(0, 300);
+      throw new HttpError(
+        502,
+        'gemini_error',
+        detail
+          ? `The assistant could not answer: ${detail}`
+          : `The assistant could not answer (HTTP ${response.status}).`,
+        { payload: { status: response.status } },
+      );
+    }
+    const answer = (body?.candidates?.[0]?.content?.parts || [])
+      .filter((part) => part && typeof part.text === 'string' && !part.thought)
+      .map((part) => part.text)
+      .join('')
+      .trim();
+    if (!answer) {
+      throw new HttpError(502, 'gemini_empty', 'The assistant returned an empty answer. Try again.');
+    }
+    return answer;
+  }
+
+  /**
+   * One Chat Completions call, shared by OpenAI and xAI (Grok). A rejected key is reported plainly
+   * so the member knows to change it on the AI provider screen rather than retrying the question.
+   */
+  async function chatCompletionAnswer({ apiBase, apiKey, model, provider, system, messages }) {
+    const label = AI_PROVIDERS[provider]?.label || 'The AI provider';
+    const response = await fetchImpl(`${apiBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'system', content: system.slice(0, 20000) }, ...messages],
+        temperature: 0.2,
+        max_completion_tokens: 1200,
+      }),
+    });
+    const text = await response.text();
+    let body = {};
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = {};
+    }
+    if (response.status === 429) throw assistantBusy();
+    if (response.status === 401 || response.status === 403) {
+      throw new HttpError(
+        502,
+        'ai_key_rejected',
+        `${label} rejected the saved API key. Replace it on the AI provider screen.`,
+        { payload: { status: response.status } },
+      );
+    }
+    if (!response.ok) {
+      const detail = String(body?.error?.message || '').slice(0, 300);
+      throw new HttpError(
+        502,
+        'ai_provider_error',
+        detail
+          ? `${label} could not answer: ${detail}`
+          : `${label} could not answer (HTTP ${response.status}).`,
+        { payload: { status: response.status } },
+      );
+    }
+    const raw = body?.choices?.[0]?.message?.content;
+    const answer = (typeof raw === 'string'
+      ? raw
+      : Array.isArray(raw)
+        ? raw.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+        : ''
+    ).trim();
+    if (!answer) {
+      throw new HttpError(502, 'ai_empty', 'The assistant returned an empty answer. Try again.');
+    }
+    return answer;
+  }
+
   /**
    * POST /api/documents/ask answers a member's question about one method.
    *
@@ -2746,8 +3041,11 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
    * have one question in flight at a time.
    */
   async function askDocument(request) {
-    const { membership, recordId: memberRecordId } = await requireMember(request);
-    if (!config.geminiApiKey) {
+    const { identity, membership, recordId: memberRecordId } = await requireMember(request);
+    // A Max member may answer on their own provider; otherwise the lab's Gemini key answers.
+    const own = membership.level === 'max' ? await readMemberAiValue(identity.email) : null;
+    const usesGemini = !own || own.provider === 'gemini';
+    if (!own && !config.geminiApiKey) {
       throw new HttpError(
         500,
         'gemini_not_configured',
@@ -2783,7 +3081,8 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
         { headers: { 'Retry-After': '5' } },
       );
     }
-    const waitSeconds = geminiGate();
+    // The minute gate protects the lab's key; a member's own key brings its own rate limits.
+    const waitSeconds = own ? 0 : geminiGate();
     if (waitSeconds > 0) {
       throw new HttpError(
         429,
@@ -2803,14 +3102,15 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
 
     const method = mapMethod(record, '');
     const context = documentContext(record.fields || {});
-    const pdf = await documentPdf(record);
+    // Only Gemini accepts a PDF inline; OpenAI and Grok answer from the recorded details.
+    const pdf = usesGemini ? await documentPdf(record) : null;
     // The lab pairs an ISO method with its AATCC counterpart through a link column. When a pair is
     // recorded, the counterpart's PDF travels with the question so the answer can compare them; an
     // unpaired row simply answers from its own document, as before.
     const counterpart = await counterpartRecord(record);
     const counterpartMethod = counterpart ? mapMethod(counterpart, '') : null;
     const counterpartContext = counterpart ? documentContext(counterpart.fields || {}) : '';
-    let counterpartPdf = counterpart ? await documentPdf(counterpart) : null;
+    let counterpartPdf = usesGemini && counterpart ? await documentPdf(counterpart) : null;
     if (
       pdf &&
       counterpartPdf &&
@@ -2874,63 +3174,38 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
 
     if (memberRecordId) askingMembers.add(memberRecordId);
     try {
-      const response = await fetchImpl(
-        `${config.geminiApiBase}/models/${encodeURIComponent(config.geminiModel)}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': config.geminiApiKey,
-          },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: system.slice(0, 20000) }] },
-            contents,
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
-          }),
-        },
-      );
-      const text = await response.text();
-      let body = {};
-      try {
-        body = JSON.parse(text);
-      } catch {
-        body = {};
-      }
-      // A 429 from Google is not retried here: retrying is exactly what trips the limit. The
-      // member gets a short Retry-After and their reserved question back.
-      if (response.status === 429) {
-        throw new HttpError(
-          429,
-          'assistant_busy',
-          'The AI service is busy right now. Try again in a minute.',
-          { payload: { retryAfter: 60 }, headers: { 'Retry-After': '60' } },
-        );
-      }
-      if (!response.ok) {
-        const detail = String(body?.error?.message || '').slice(0, 300);
-        throw new HttpError(
-          502,
-          'gemini_error',
-          detail
-            ? `The assistant could not answer: ${detail}`
-            : `The assistant could not answer (HTTP ${response.status}).`,
-          { payload: { status: response.status } },
-        );
-      }
-
-      const answer = (body?.candidates?.[0]?.content?.parts || [])
-        .filter((part) => part && typeof part.text === 'string' && !part.thought)
-        .map((part) => part.text)
-        .join('')
-        .trim();
-      if (!answer) {
-        throw new HttpError(502, 'gemini_empty', 'The assistant returned an empty answer. Try again.');
+      let answer;
+      if (usesGemini) {
+        answer = await geminiAnswer({
+          apiBase: config.geminiApiBase,
+          apiKey: own ? own.key : config.geminiApiKey,
+          model: own ? own.model : config.geminiModel,
+          system,
+          contents,
+        });
+      } else {
+        answer = await chatCompletionAnswer({
+          apiBase: own.provider === 'openai' ? config.openaiApiBase : config.xaiApiBase,
+          apiKey: own.key,
+          model: own.model,
+          provider: own.provider,
+          system,
+          messages: [
+            ...sanitiseChatHistory(payload?.history).map((turn) => ({
+              role: turn.role === 'model' ? 'assistant' : 'user',
+              content: turn.text,
+            })),
+            { role: 'user', content: question },
+          ],
+        });
       }
       return jsonResponse(
         200,
         {
           answer,
-          model: config.geminiModel,
+          provider: own ? own.provider : 'gemini',
+          model: own ? own.model : config.geminiModel,
+          usingOwnKey: Boolean(own),
           methodId: recordId,
           groundedIn: pdf ? 'pdf' : 'metadata',
           comparison: counterpart
@@ -3187,11 +3462,11 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
     if (method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
-        headers: { Allow: 'GET, HEAD, POST, PATCH, DELETE, OPTIONS', ...corsHeaders(config) },
+        headers: { Allow: 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS', ...corsHeaders(config) },
       });
     }
-    if (!['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'].includes(method)) {
-      throw new HttpError(405, 'method_not_allowed', 'Only GET, HEAD, POST, PATCH and DELETE are supported.');
+    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      throw new HttpError(405, 'method_not_allowed', 'Only GET, HEAD, POST, PUT, PATCH and DELETE are supported.');
     }
 
     if (url.pathname === '/healthz') {
@@ -3275,6 +3550,14 @@ export function createProxy({ env = {}, fetchImpl = fetch, getKey, now = Date.no
         throw new HttpError(405, 'method_not_allowed', 'Only GET and HEAD are supported.');
       }
       return inviteStatus(request);
+    }
+
+    // A Max member's own AI provider for the Ask AI button: read, save or remove.
+    if (url.pathname === '/api/ai/provider') {
+      if (method === 'GET' || method === 'HEAD') return aiProviderStatus(request);
+      if (method === 'PUT') return saveAiProvider(request);
+      if (method === 'DELETE') return clearAiProvider(request);
+      throw new HttpError(405, 'method_not_allowed', 'Use GET, PUT or DELETE.');
     }
 
     if (url.pathname === '/api/invite/redeem') {

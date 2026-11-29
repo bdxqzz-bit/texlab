@@ -19,6 +19,7 @@ import androidx.navigation.compose.rememberNavController
 import com.bdx.texlab.push.NotificationHistory
 import com.bdx.texlab.push.NotificationPermissionPrompt
 import com.bdx.texlab.ui.screens.AboutScreen
+import com.bdx.texlab.ui.screens.AiProviderScreen
 import com.bdx.texlab.ui.screens.AdminConsoleScreen
 import com.bdx.texlab.ui.screens.AdminMemberSheet
 import com.bdx.texlab.ui.screens.MethodUploadSheet
@@ -98,6 +99,7 @@ private fun MemberArea(state: AppUiState, viewModel: AppViewModel) {
                 onTogglePush = viewModel::setPushEnabled,
                 onOpenAdmin = { navController.navigate("admin") },
                 onOpenInvite = viewModel::openInvite,
+                onOpenAiProvider = { navController.navigate("ai") },
                 onOpenMembership = viewModel::openMembership,
                 onOpenContact = { navController.navigate("contact") },
                 onOpenAbout = { navController.navigate("about") },
@@ -121,6 +123,18 @@ private fun MemberArea(state: AppUiState, viewModel: AppViewModel) {
                 onSelectFile = viewModel::selectUploadFile,
                 onClearFile = viewModel::clearUploadFile,
                 onSubmitUpload = viewModel::submitMethodUpload,
+            )
+        }
+
+        // Max only: answer Ask AI on the member's own Gemini, OpenAI or Grok key. The entry point
+        // is hidden for other levels and the proxy refuses their keys anyway.
+        composable("ai") {
+            AiProviderScreen(
+                level = state.level,
+                onLoad = viewModel::aiProvider,
+                onSave = viewModel::saveAiProvider,
+                onRemove = viewModel::removeAiProvider,
+                onBack = { navController.popBackStack() },
             )
         }
 

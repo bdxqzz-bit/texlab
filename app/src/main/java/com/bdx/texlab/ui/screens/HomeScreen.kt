@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Badge
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bdx.texlab.data.MembershipLevel
 import com.bdx.texlab.ui.AppUiState
 
 /** Standard families the library is split into; each is an Airtable table. */
@@ -73,6 +75,7 @@ fun HomeScreen(
     onTogglePush: (Boolean) -> Unit,
     onOpenAdmin: () -> Unit,
     onOpenInvite: () -> Unit,
+    onOpenAiProvider: () -> Unit,
     onOpenMembership: () -> Unit,
     onOpenContact: () -> Unit,
     onOpenAbout: () -> Unit,
@@ -186,6 +189,19 @@ fun HomeScreen(
                                     onOpenInvite()
                                 },
                             )
+                            // Only Max may answer Ask AI on its own key, so only Max sees this.
+                            if (state.level == MembershipLevel.MAX) {
+                                DropdownMenuItem(
+                                    text = { Text("AI provider") },
+                                    leadingIcon = {
+                                        Icon(Icons.Filled.Psychology, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenAiProvider()
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Report or request") },
                                 leadingIcon = {
